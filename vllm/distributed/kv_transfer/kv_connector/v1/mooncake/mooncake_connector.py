@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import functools
 import itertools
 import logging
 import os
@@ -9,7 +10,7 @@ import queue
 import secrets
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -109,6 +110,26 @@ logger = init_logger(__name__)
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
 _SEND_EXPIRY_CHECK_INTERVAL_S: Final[float] = 1.0
+# P does not start a send this close to the time D stops waiting for it.
+_SEND_MARGIN_S: Final[float] = 10.0
+
+
+def _pull_recv_timeout_s() -> float:
+    """How long D waits for each reply from P before it fails the pull."""
+    return envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60
+
+
+def _late_write_hold_s() -> float:
+    """How long D keeps the blocks of a failed pull before reusing them.
+
+    Mooncake does not cancel the writes of a transfer that timed out or failed,
+    so P's writes can land up to its transfer timeout (MC_TRANSFER_TIMEOUT, 30 s
+    by default, at least 5 s) after the transfer started. Hold three times that.
+    """
+    timeout_s = max(5, int(os.environ.get("MC_TRANSFER_TIMEOUT") or 30))
+    return 3.0 * timeout_s
+
+
 # Decode restarts mint new layout ids, so stale peer layouts pile up. Evicting
 # one only costs that peer a LAYOUT_MISS and one layout resend.
 _MAX_PEER_LAYOUTS: Final[int] = 1024
@@ -1618,7 +1639,7 @@ class MooncakeConnectorWorker:
                 self.num_sender_workers,
             )
             # An asyncio queue to buffer incoming requests for the sender
-            self.sender_worker_queue = asyncio.Queue[tuple[bytes, bytes]]()
+            self.sender_worker_queue = asyncio.Queue[tuple[bytes, bytes, float]]()
             self.sender_loop = asyncio.new_event_loop()
             # Background thread for processing new sending requests.
             self._sender_listener_t = threading.Thread(
@@ -1644,6 +1665,10 @@ class MooncakeConnectorWorker:
         # thread. Never replaced, so that no addition is lost.
         self.finished_sending_reqs: set[ReqId] = set()
         self.finished_recving_reqs: set[ReqId] = set()
+        # (release time, request) for failed pulls whose blocks P may still
+        # write, in release order.
+        self._held_recv_reqs: deque[tuple[float, ReqId]] = deque()
+        self._late_write_hold_s = _late_write_hold_s()
         # Written from the receiver loop, drained from the worker thread.
         self._invalid_block_ids: queue.Queue[set[int]] = queue.Queue()
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -1830,7 +1855,9 @@ class MooncakeConnectorWorker:
                         (identity, self._encoder.encode(response))
                     )
                     continue
-                await self.sender_worker_queue.put((identity, metadata_bytes))
+                await self.sender_worker_queue.put(
+                    (identity, metadata_bytes, time.monotonic())
+                )
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
         except Exception as e:
@@ -1868,10 +1895,14 @@ class MooncakeConnectorWorker:
     async def _sender_worker(self, sock: zmq.asyncio.Socket):
         while True:
             try:
-                identity, metadata_bytes = await self.sender_worker_queue.get()
+                (
+                    identity,
+                    metadata_bytes,
+                    received_at,
+                ) = await self.sender_worker_queue.get()
                 try:
                     metadata = self._xfer_meta_decoder.decode(metadata_bytes)
-                    await self.send_kv_to_decode(identity, sock, metadata)
+                    await self.send_kv_to_decode(identity, sock, metadata, received_at)
                 except Exception as e:
                     logger.error("Error processing Mooncake xfer request: %s", e)
                     error_response = MooncakeXferResponse(
@@ -1888,8 +1919,14 @@ class MooncakeConnectorWorker:
                 logger.error("Error in _sender_worker: %s", e)
 
     async def send_kv_to_decode(
-        self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
+        self,
+        identity: bytes,
+        sock: zmq.asyncio.Socket,
+        meta: MooncakeXferMetadata,
+        received_at: float | None = None,
     ):
+        # D restarts its wait for P's next reply on every reply.
+        last_contact = time.monotonic() if received_at is None else received_at
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
         if meta.remote_tp_rank not in remote_tp_ranks:
@@ -1999,6 +2036,7 @@ class MooncakeConnectorWorker:
                 layout_id=meta.layout_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
+            last_contact = time.monotonic()
 
         async def wait_and_ret(
             d_req_id: ReqId, send_meta: SendBlockMeta
@@ -2080,9 +2118,10 @@ class MooncakeConnectorWorker:
 
             if len(src_ptrs):
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                deadline = last_contact + _pull_recv_timeout_s() - _SEND_MARGIN_S
                 transfer_err_msg = await self.sender_loop.run_in_executor(
                     self._sender_executor,
-                    self._send_blocks,
+                    functools.partial(self._send_blocks, deadline=deadline),
                     remote_session,
                     src_ptrs,
                     dst_ptrs,
@@ -2121,6 +2160,7 @@ class MooncakeConnectorWorker:
                 layout_id=meta.layout_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
+            last_contact = time.monotonic()
 
     def resolve_need_send(
         self,
@@ -2491,8 +2531,12 @@ class MooncakeConnectorWorker:
         src_ptrs: NDArray[np.uint64],
         dst_ptrs: NDArray[np.uint64],
         lengths: NDArray[np.uint64],
+        deadline: float = float("inf"),
     ) -> str | None:
         """Moves one submission and returns why it failed, or None on success."""
+        # Checked here, after any wait for a sender thread.
+        if time.monotonic() > deadline:
+            return "Skipped send: decode stopped waiting for this pull"
         total_bytes = int(lengths.sum())
         num_ranges = len(src_ptrs)
         start_time = time.perf_counter()
@@ -2851,6 +2895,9 @@ class MooncakeConnectorWorker:
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
+        now = time.monotonic()
+        while self._held_recv_reqs and self._held_recv_reqs[0][0] <= now:
+            self.finished_recving_reqs.add(self._held_recv_reqs.popleft()[1])
         finished_sending_reqs = _drain(self.finished_sending_reqs)
         finished_recving_reqs = _drain(self.finished_recving_reqs)
 
@@ -2934,10 +2981,7 @@ class MooncakeConnectorWorker:
                     ) as sock,
                     _lost_peer_monitor(sock) as monitor,
                 ):
-                    sock.setsockopt(
-                        zmq.RCVTIMEO,
-                        (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000,
-                    )
+                    sock.setsockopt(zmq.RCVTIMEO, int(_pull_recv_timeout_s() * 1000))
                     await sock.send(encoded_data)
                     while True:
                         ret_msg = await _recv_unless_lost(sock, monitor)
@@ -3043,7 +3087,11 @@ class MooncakeConnectorWorker:
         if pull_meta.pull_tasks_count > 0:
             pull_meta.pull_tasks_count -= 1
         if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
-            self.finished_recving_reqs.add(pull_meta.d_req_id)
+            if pull_meta.failed:
+                release_at = time.monotonic() + self._late_write_hold_s
+                self._held_recv_reqs.append((release_at, pull_meta.d_req_id))
+            else:
+                self.finished_recving_reqs.add(pull_meta.d_req_id)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain the blocks whose remote KV load failed since the last call."""

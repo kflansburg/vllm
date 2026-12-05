@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import msgspec
@@ -1184,6 +1184,11 @@ def test_scheduler_request_finished():
     assert "id-1" in scheduler_connector._reqs_not_processed
 
 
+def _settled_recvs(worker: MooncakeConnectorWorker) -> set[str]:
+    """Pulls that finished, including failed ones still held for late writes."""
+    return worker.finished_recving_reqs | {req for _, req in worker._held_recv_reqs}
+
+
 def _live_peer_monitor() -> MagicMock:
     """A ZMQ socket monitor that never reports a lost peer."""
 
@@ -1634,7 +1639,9 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                     assert worker.finished_sending_reqs == (
                         set() if pp_rank == 0 else {"p-req"}
                     )
-                send.assert_called_once_with("consumer:1234", [0x1100], [0x2200], [256])
+                send.assert_called_once_with(
+                    "consumer:1234", [0x1100], [0x2200], [256], deadline=ANY
+                )
         finally:
             worker.shutdown()
             worker.is_kv_consumer = True
@@ -1718,10 +1725,7 @@ async def test_kv_producer(monkeypatch):
             await prefill_worker.send_kv_to_decode(identity, mock_socket, xfer_meta)
             src, dst, lens = expected_transfers(0x1000, 0x2000, [10, 11], [20, 21])
             mock_send_blocks.assert_called_once_with(
-                "consumer-host:54321",
-                src,
-                dst,
-                lens,
+                "consumer-host:54321", src, dst, lens, deadline=ANY
             )
             mock_socket.send_multipart.assert_called_once()
 
@@ -1750,10 +1754,7 @@ async def test_kv_producer(monkeypatch):
             # Verify transfer parameters are correct: 11 to 20
             src, dst, lens = expected_transfers(0x1000, 0x2000, [11], [20])
             mock_send_blocks.assert_called_once_with(
-                "consumer-host:54321",
-                src,
-                dst,
-                lens,
+                "consumer-host:54321", src, dst, lens, deadline=ANY
             )
             mock_socket.send_multipart.assert_called_once()
 
@@ -1901,7 +1902,7 @@ async def test_peer_failure_only_settles_its_pending_requests(terminal):
             ),
             metas,
         )
-        assert worker.finished_recving_reqs == {meta.d_req_id for meta in requests}
+        assert _settled_recvs(worker) == {meta.d_req_id for meta in requests}
         assert all(meta.pull_tasks_count == 0 for meta in requests)
         worker.shutdown()
 
@@ -1990,7 +1991,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             )
             assert meta.pull_tasks_count == 0
             assert meta.failed
-            assert worker.finished_recving_reqs == {meta.d_req_id}
+            assert _settled_recvs(worker) == {meta.d_req_id}
             assert worker.get_block_ids_with_load_errors() == {100}
             stats = worker.get_kv_connector_stats()
             assert stats is not None
@@ -2480,6 +2481,78 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
 
         producer.sender_loop = sender_loop
         producer.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_send_skipped_after_decode_stops_waiting():
+    """P must not write into blocks D may already have handed to another request."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [256]
+        producer.kv_block_len_per_layer = [256]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+        sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+
+        send_meta = SendBlockMeta(
+            p_req_id="p-req",
+            transfer_id="xfer",
+            local_block_ids=[[1]],
+            ready=asyncio.Event(),
+        )
+        send_meta.ready.set()
+        producer.reqs_need_send["xfer"] = send_meta
+        metadata = _xfer_meta(
+            [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+            {"d-req": ("xfer", [[100]])},
+        )
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        # D stopped waiting for this pull before P got to it.
+        received_at = time.monotonic() - mooncake_connector._pull_recv_timeout_s()
+        with patch.object(producer.transfer_backend, "transfer_sync_arrays") as send:
+            await producer.send_kv_to_decode(b"consumer", sock, metadata, received_at)
+        send.assert_not_called()
+
+        response = producer._xfer_resp_decoder.decode(
+            sock.send_multipart.call_args.args[0][1]
+        )
+        assert response.err_reqs == ["d-req"]
+
+        producer.sender_loop = sender_loop
+        producer.shutdown()
+
+
+def test_failed_pull_holds_blocks_for_late_writes():
+    """D must not reuse a failed pull's blocks while P's writes may land."""
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, _):
+        pull_meta = PullReqMeta(
+            d_req_id="d-req",
+            transfer_id="xfer",
+            local_block_ids=[[100]],
+            remote_engine_id="p-engine",
+            remote_bootstrap_addr="http://bootstrap:33333",
+            pull_tasks_count=1,
+        )
+        worker.process_pulling_result(
+            MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH, err_reqs=["d-req"]
+            ),
+            {"d-req": pull_meta},
+        )
+
+        # The failure is reported at once, but the blocks stay held.
+        assert worker.get_block_ids_with_load_errors() == {100}
+        assert worker.get_finished()[1] is None
+        later = time.monotonic() + worker._late_write_hold_s
+        with patch("time.monotonic", return_value=later):
+            assert worker.get_finished()[1] == {"d-req"}
+        worker.shutdown()
 
 
 # A P worker that takes one pull and never answers it.
