@@ -2482,6 +2482,38 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
         producer.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("extra_config", "expected"),
+    [
+        ({"device_name": "mlx5_0,mlx5_1"}, "mlx5_0,mlx5_1"),
+        ({"device_name_per_gpu": ["mlx5_0", "mlx5_1,mlx5_2"]}, "mlx5_1,mlx5_2"),
+    ],
+)
+def test_transfer_engine_gets_the_current_gpus_devices(
+    monkeypatch, extra_config, expected
+):
+    """Each rank's transfer engine registers only its own GPU's RDMA devices."""
+    import vllm.platforms
+
+    monkeypatch.setattr(
+        vllm.platforms.current_platform,
+        "visible_device_id_to_physical_device_id",
+        lambda device_id: 1,
+    )
+    vllm_config = _make_worker_vllm_config("kv_producer", extra_config)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies(),
+        patch.object(FakeMooncakeWrapper, "initialize", return_value=0) as init,
+    ):
+        worker = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        assert init.call_args.args[3] == expected
+        worker.shutdown()
+
+
 # A P worker that takes one pull and never answers it.
 _SILENT_PREFILL_WORKER = """
 import zmq

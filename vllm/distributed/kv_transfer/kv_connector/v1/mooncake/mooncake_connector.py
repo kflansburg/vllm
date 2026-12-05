@@ -68,6 +68,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     clear_shared_transfer_engine,
     register_shared_transfer_engine,
 )
+from vllm.distributed.mooncake_store import device_name_for_current_gpu
 from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -1518,11 +1519,16 @@ class MooncakeConnectorWorker:
                         "Unset WITH_NVIDIA_PEERMEM to use DMA-BUF, or disable "
                         "the extensible KV cache."
                     )
-        device_name = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
-            "device_name", ""
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        device_name = extra_config.get("device_name", "")  # type: ignore[union-attr]
+        device_name = device_name_for_current_gpu(
+            device_name,
+            extra_config.get("device_name_per_gpu"),  # type: ignore[union-attr]
         )
         logger.info(
-            "The Mooncake Transfer Engine is using %s as its protocol.", protocol
+            "The Mooncake Transfer Engine is using %s as its protocol, devices %r.",
+            protocol,
+            device_name,
         )
         self.transfer_backend: TransferBackend = TransferEngineBackend(
             engine_cls=TransferEngine,

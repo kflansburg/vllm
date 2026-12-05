@@ -43,18 +43,7 @@ class MooncakeStoreConfig:
     def __post_init__(self) -> None:
         if self.mode not in ("embedded", "standalone-store"):
             raise ValueError(f"unknown Mooncake mode: {self.mode!r}")
-        names = self.device_name_per_gpu
-        if names is not None:
-            if self.device_name:
-                raise ValueError("set device_name or device_name_per_gpu, not both")
-            if not (
-                isinstance(names, list)
-                and names
-                and all(isinstance(name, str) and name.strip() for name in names)
-            ):
-                raise ValueError(
-                    "device_name_per_gpu must be a non-empty list of device names"
-                )
+        check_device_names(self.device_name, self.device_name_per_gpu)
         if self.local_buffer_size <= 0:
             raise ValueError("local_buffer_size must be > 0")
         if self.mode == "embedded" and self.global_segment_size == 0:
@@ -139,9 +128,30 @@ def _parse_size(value: Any) -> int:
     return int(numeric_value * multiplier)
 
 
-def _device_name_for_current_gpu(config: MooncakeStoreConfig) -> str:
-    if config.device_name_per_gpu is None:
-        return config.device_name
+def check_device_names(device_name: str, device_name_per_gpu: Any) -> None:
+    """Validate a `device_name` / `device_name_per_gpu` pair."""
+    if device_name_per_gpu is None:
+        return
+    if device_name:
+        raise ValueError("set device_name or device_name_per_gpu, not both")
+    if not (
+        isinstance(device_name_per_gpu, list)
+        and device_name_per_gpu
+        and all(isinstance(name, str) and name.strip() for name in device_name_per_gpu)
+    ):
+        raise ValueError("device_name_per_gpu must be a non-empty list of device names")
+
+
+def device_name_for_current_gpu(
+    device_name: str, device_name_per_gpu: list[str] | None
+) -> str:
+    """Return the RDMA devices for the current GPU.
+
+    `device_name_per_gpu`, when set, is indexed by physical GPU ID.
+    """
+    check_device_names(device_name, device_name_per_gpu)
+    if device_name_per_gpu is None:
+        return device_name
     import torch
 
     from vllm.platforms import current_platform
@@ -149,9 +159,9 @@ def _device_name_for_current_gpu(config: MooncakeStoreConfig) -> str:
     gpu = current_platform.visible_device_id_to_physical_device_id(
         torch.accelerator.current_device_index()
     )
-    if gpu >= len(config.device_name_per_gpu):
+    if gpu >= len(device_name_per_gpu):
         raise ValueError(f"device_name_per_gpu has no entry for physical GPU {gpu}")
-    return config.device_name_per_gpu[gpu]
+    return device_name_per_gpu[gpu]
 
 
 def setup_mooncake_store(
@@ -182,7 +192,11 @@ def setup_mooncake_store(
         setup_kwargs["tenant_id"] = config.tenant_id
     if engine is not None:
         setup_kwargs["engine"] = engine
-    rdma_devices = "" if engine is not None else _device_name_for_current_gpu(config)
+    rdma_devices = (
+        ""
+        if engine is not None
+        else device_name_for_current_gpu(config.device_name, config.device_name_per_gpu)
+    )
     try:
         ret = store.setup(
             local_hostname,
